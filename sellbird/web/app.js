@@ -2726,7 +2726,121 @@ function clearCompanyFilters() {
   renderCompaniesPage(0);
 }
 
-function downloadFilteredCompanies(all) {
+// A minimal Excel workbook (.xlsx), built in the browser with no library:
+// one sheet, a bold header row, strings kept as text (so phone numbers keep
+// their leading zeros) and numbers as numbers. An .xlsx is a zip of a few
+// XML files; they are stored uncompressed, which every reader accepts.
+function xlsxBlob(sheetName, header, rows) {
+  const esc = v => String(v ?? '')
+    // Control characters are not allowed in XML at all.
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 32767)  // Excel's limit for one cell
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+  const colName = i => {
+    let s = '';
+    for (i += 1; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + (i - 1) % 26) + s;
+    return s;
+  };
+  const cell = (v, r, c, style) => {
+    const ref = colName(c) + (r + 1);
+    const s = style ? ' s="1"' : '';
+    if (typeof v === 'number' && isFinite(v)) return '<c r="' + ref + '"' + s + '><v>' + v + '</v></c>';
+    return '<c r="' + ref + '"' + s + ' t="inlineStr"><is><t xml:space="preserve">' + esc(v) + '</t></is></c>';
+  };
+  const sheetRows = [header, ...rows].map((row, r) =>
+    '<row r="' + (r + 1) + '">' + row.map((v, c) => cell(v, r, c, r === 0)).join('') + '</row>').join('');
+  const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const files = {
+    '[Content_Types].xml': xml +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+      '</Types>',
+    '_rels/.rels': xml +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+      '</Relationships>',
+    'xl/workbook.xml': xml +
+      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+      '<sheets><sheet name="' + esc(sheetName).slice(0, 31) + '" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': xml +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+      '</Relationships>',
+    'xl/styles.xml': xml +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>' +
+      '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+      '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+      '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+      '</styleSheet>',
+    'xl/worksheets/sheet1.xml': xml +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      '<sheetData>' + sheetRows + '</sheetData>' +
+      '<autoFilter ref="A1:' + colName(header.length - 1) + (rows.length + 1) + '"/>' +
+      '</worksheet>'
+  };
+  return new Blob([zipStored(files)],
+    { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+
+// An uncompressed ("stored") zip of {name: text} entries.
+function zipStored(files) {
+  const enc = new TextEncoder();
+  const crcTable = zipStored._t || (zipStored._t = Array.from({ length: 256 }, (_, n) => {
+    for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1;
+    return n >>> 0;
+  }));
+  const crc32 = b => {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  };
+  const header = (sig, size) => { const v = new DataView(new ArrayBuffer(size)); v.setUint32(0, sig, true); return v; };
+  const parts = [], central = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const nameB = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const local = header(0x04034b50, 30);
+    local.setUint16(4, 20, true); local.setUint16(6, 0x0800, true);  // UTF-8 names
+    local.setUint32(14, crc, true); local.setUint32(18, data.length, true);
+    local.setUint32(22, data.length, true); local.setUint16(26, nameB.length, true);
+    parts.push(local, nameB, data);
+    const cen = header(0x02014b50, 46);
+    cen.setUint16(4, 20, true); cen.setUint16(6, 20, true); cen.setUint16(8, 0x0800, true);
+    cen.setUint32(16, crc, true); cen.setUint32(20, data.length, true);
+    cen.setUint32(24, data.length, true); cen.setUint16(28, nameB.length, true);
+    cen.setUint32(42, offset, true);
+    central.push(cen, nameB);
+    offset += 30 + nameB.length + data.length;
+  }
+  const cenSize = central.reduce((n, p) => n + p.byteLength, 0);
+  const end = header(0x06054b50, 22);
+  const count = Object.keys(files).length;
+  end.setUint16(8, count, true); end.setUint16(10, count, true);
+  end.setUint32(12, cenSize, true); end.setUint32(16, offset, true);
+  const out = new Uint8Array(offset + cenSize + 22);
+  let pos = 0;
+  for (const p of [...parts, ...central, end]) {
+    const b = p instanceof Uint8Array ? p : new Uint8Array(p.buffer);
+    out.set(b, pos); pos += b.length;
+  }
+  return out;
+}
+
+function downloadFilteredCompanies(all, format) {
   const rows = all ? _companies : filteredCompanies();
   if (!rows.length) {
     showToast('No companies to download.', 'error');
@@ -2828,6 +2942,7 @@ function renderCompaniesPage(page) {
       '</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">' +
       '<button class="btn btn-secondary btn-sm" onclick="clearCompanyFilters()">Clear filters</button>' +
       '<button class="btn btn-primary btn-sm" onclick="downloadFilteredCompanies(false)">Download filtered CSV</button>' +
+      '<button class="btn btn-primary btn-sm" onclick="downloadFilteredCompanies(false,\'xlsx\')">Download filtered Excel</button>' +
       '</div></div>'
     : '';
 
@@ -2837,8 +2952,10 @@ function renderCompaniesPage(page) {
     (_companyFiltersOpen ? '▲' : '▼') + '</button>' +
     '<span class="muted">' + all.length + ' matching / ' + _companies.length + ' companies</span>' +
     '<span style="flex:1"></span>' +
-    '<button class="btn btn-secondary btn-sm" onclick="downloadFilteredCompanies(false)">Download filtered</button>' +
-    '<button class="btn btn-ghost btn-sm" onclick="downloadFilteredCompanies(true)">Download all</button>' +
+    '<button class="btn btn-secondary btn-sm" onclick="downloadFilteredCompanies(false)">Download filtered CSV</button>' +
+    '<button class="btn btn-secondary btn-sm" onclick="downloadFilteredCompanies(false,\'xlsx\')">Download filtered Excel</button>' +
+    '<button class="btn btn-ghost btn-sm" onclick="downloadFilteredCompanies(true)">All CSV</button>' +
+    '<button class="btn btn-ghost btn-sm" onclick="downloadFilteredCompanies(true,\'xlsx\')">All Excel</button>' +
     '</div>' + panel;
 
   if (!all.length) {
