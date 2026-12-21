@@ -2750,22 +2750,38 @@ function downloadFilteredCompanies(all) {
     ['Added', c => c.created_at || '']
   ];
 
-  const csvCell = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
-  const csv = [
-    columns.map(c => csvCell(c[0])).join(','),
-    ...rows.map(r => columns.map(c => csvCell(c[1](r))).join(','))
-  ].join('\r\n');
+  const excel = format === 'xlsx';
+  let blob;
+  if (excel) {
+    blob = xlsxBlob('Companies', columns.map(c => c[0]),
+      rows.map(r => columns.map(c => c[1](r))));
+  } else {
+    // Line breaks inside a field (scraped addresses often carry them) become
+    // spaces so one company is always one line, whatever opens the file.
+    const csvCell = value => '"' + String(value ?? '').replace(/[\r\n]+/g, ' ')
+      .replace(/"/g, '""') + '"';
+    const csv = [
+      columns.map(c => csvCell(c[0])).join(','),
+      ...rows.map(r => columns.map(c => csvCell(c[1](r))).join(','))
+    ].join('\r\n');
+    blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+  }
 
-  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = all ? 'sellbird-all-companies.csv' : 'sellbird-filtered-companies.csv';
+  // The row count in the name keeps a filtered file from being mistaken for
+  // an earlier full download sitting in the same folder.
+  a.download = (all ? 'sellbird-all-companies-' : 'sellbird-filtered-companies-') +
+    rows.length + (excel ? '.xlsx' : '.csv');
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
-  showToast('Downloaded ' + rows.length + ' companies.', 'success');
+  // Revoking at once cancels the download in Safari and some embedded
+  // browsers before it starts; give it time, as downloadCsv does.
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  showToast('Downloaded ' + rows.length + ' of ' + _companies.length + ' companies' +
+    (all ? '.' : ' (filtered).'), 'success');
 }
 
 async function loadCompanies() {
