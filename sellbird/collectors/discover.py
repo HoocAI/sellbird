@@ -373,6 +373,7 @@ class Business:
     source_url: str = ""
     provider: str = ""
     raw_title: str = ""             # SERP evidence for junk filtering before normalization
+    phone_lookup_available: bool = False  # Reef says a hidden number can be retrieved
 
     def identity(self) -> str:
         return self.domain or self.external_id
@@ -1460,6 +1461,287 @@ class ScavioSearch(ScavioProvider):
         return out
 
 
+class ReefJustdial(DiscoveryProvider):
+    """Justdial listings and phone-number retrieval through ReefAPI."""
+
+    key = "reef_justdial"
+    label = "ReefAPI Justdial"
+    kind = "listings"
+    blurb = (
+        "Justdial business listings with phone numbers. Retrieves hidden "
+        "numbers when Justdial marks them as available."
+    )
+    cost_note = (
+        "2 Reef credits per successful API call. Sellbird estimates using "
+        "$0.0015 per credit; actual recorded spend uses credits reported "
+        "by Reef."
+    )
+    caveat = (
+        "Each search returns at most 10 listings. Use multiple categories "
+        "and cities to expand coverage. Returned listings can be outside "
+        "the requested city; actual listing address is retained."
+    )
+    signup_url = "https://reefapi.com/justdial-api"
+    env_keys = ("reef_api_key",)
+
+    API = "https://api.reefapi.com"
+    CREDIT_USD = 0.0015
+    CREDITS_PER_CALL = 2
+    MAX_RESULTS = 10
+
+    def estimate(self, queries):
+        # One search plus, in the worst case, one hidden-number lookup
+        # for each of its 10 returned listings.
+        calls_per_query = 1 + self.MAX_RESULTS
+        return (
+            len(queries)
+            * calls_per_query
+            * self.CREDITS_PER_CALL
+            * self.CREDIT_USD
+        )
+
+    def _charge(self, payload):
+        meta = payload.get("meta") or {}
+        credits = meta.get("charged_credits", self.CREDITS_PER_CALL)
+        if (
+            isinstance(credits, (int, float))
+            and not isinstance(credits, bool)
+            and math.isfinite(credits)
+            and credits >= 0
+        ):
+            self.last_cost += float(credits) * self.CREDIT_USD
+        else:
+            self.last_cost += self.CREDITS_PER_CALL * self.CREDIT_USD
+
+    async def _post(self, client, env, endpoint, body):
+        call_cost = self.CREDITS_PER_CALL * self.CREDIT_USD
+        if self.last_cost + call_cost > self.remaining_budget + 1e-12:
+            raise ProviderExhausted(
+                "ReefAPI: budget reached before the next API call"
+            )
+
+        try:
+            response = await client.post(
+                f"{self.API}{endpoint}",
+                headers={
+                    "x-api-key": env["reef_api_key"],
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json=body,
+            )
+        except httpx.HTTPError:
+            raise RuntimeError(
+                "ReefAPI: request failed; check connectivity and try again"
+            ) from None
+
+        if response.status_code in (401, 403, 402, 429):
+            reasons = {
+                401: "invalid API key",
+                403: "access refused",
+                402: "insufficient credits",
+                429: "rate limit reached",
+            }
+            raise ProviderExhausted(
+                f"ReefAPI {response.status_code}: "
+                f"{reasons[response.status_code]}"
+            )
+
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"ReefAPI {response.status_code}: request failed"
+            )
+
+        try:
+            payload = response.json()
+        except ValueError:
+            raise RuntimeError("ReefAPI: response was not valid JSON") from None
+
+        if not isinstance(payload, dict):
+            raise RuntimeError("ReefAPI: unexpected response format")
+
+        # Reef's successful envelope is {"ok": true, "data": ..., "meta": ...}.
+        if payload.get("ok") is not True:
+            error = payload.get("error")
+            message = ""
+            if isinstance(error, dict):
+                message = str(error.get("message") or error.get("code") or "")
+            elif isinstance(error, str):
+                message = error
+            raise RuntimeError(
+                "ReefAPI: request was not successful"
+                + (f" ({message[:160]})" if message else "")
+            )
+
+        # Charge only successful API calls, using Reef's reported credits.
+        self._charge(payload)
+        return payload.get("data") or {}
+
+    @staticmethod
+    def _phones(value, key_hint=""):
+        """Extract phone-like values from Reef's phone response."""
+        found = []
+
+        if isinstance(value, dict):
+            for key, child in value.items():
+                hint = str(key).lower()
+                if any(word in hint for word in (
+                    "phone", "mobile", "telephone", "contact", "number", "tel"
+                )):
+                    found.extend(ReefJustdial._phones(child, hint))
+                elif isinstance(child, (dict, list)):
+                    found.extend(ReefJustdial._phones(child, hint))
+
+        elif isinstance(value, list):
+            for child in value:
+                found.extend(ReefJustdial._phones(child, key_hint))
+
+        elif isinstance(value, (str, int, float)) and key_hint:
+            # Accept formatted phone numbers, but reject short IDs and
+            # implausibly long digit strings.
+            text_value = str(value)
+            for candidate in re.findall(
+                r"(?<!\d)\+?\d[\d\s().-]{5,}\d(?!\d)", text_value
+            ):
+                digits = re.sub(r"\D", "", candidate)
+                if 7 <= len(digits) <= 15:
+                    found.append(candidate.strip())
+
+        unique = []
+        seen = set()
+        for number in found:
+            digits = re.sub(r"\D", "", number)
+            if digits and digits not in seen:
+                seen.add(digits)
+                unique.append(number)
+        return unique
+
+    @staticmethod
+    def _phone_from_listing(item):
+        value = item.get("phone")
+        if isinstance(value, list):
+            raw = value
+        else:
+            raw = [value] if value else []
+
+        numbers = []
+        seen = set()
+        for entry in raw:
+            for candidate in re.findall(
+                r"(?<!\d)\+?\d[\d\s().-]{5,}\d(?!\d)", str(entry)
+            ):
+                digits = re.sub(r"\D", "", candidate)
+                if 7 <= len(digits) <= 15 and digits not in seen:
+                    seen.add(digits)
+                    numbers.append(candidate.strip())
+        return numbers
+
+    async def fetch(self, client, env, query):
+        # Reef expects a city, not "Noida, India".
+        city = (query.location or "").split(",")[0].strip()
+        if not city:
+            city = query.location.strip()
+
+        data = await self._post(
+            client,
+            env,
+            "/justdial/v1/search",
+            {
+                "query": query.term,
+                "city": city,
+                "page": 1,
+            },
+        )
+
+        items = data.get("results") or []
+        if not isinstance(items, list):
+            raise RuntimeError("ReefAPI: search results were not a list")
+
+        out = []
+        for item in items[:self.MAX_RESULTS]:
+            if not isinstance(item, dict):
+                continue
+
+            business_id = str(item.get("business_id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not name or not business_id:
+                continue
+
+            phones = self._phone_from_listing(item)
+
+            # Defer hidden-number retrieval to the quota-controlled worker.
+            # Discovery only records that Reef says a number is available.
+            phone_lookup_available = (
+                not phones and item.get("show_number_available") is True
+            )
+
+            # Keep visible-phone listings and eligible hidden-phone listings.
+            if not phones and not phone_lookup_available:
+                continue
+
+            address_data = item.get("address") or {}
+            if isinstance(address_data, dict):
+                address_parts = [
+                    address_data.get("text"),
+                    address_data.get("area"),
+                    address_data.get("city"),
+                    address_data.get("state"),
+                    address_data.get("pincode"),
+                ]
+                address = ", ".join(
+                    str(part).strip()
+                    for part in address_parts
+                    if part and str(part).strip()
+                )
+                actual_city = str(address_data.get("city") or "").strip()
+                actual_area = str(address_data.get("area") or "").strip()
+                location = ", ".join(
+                    part for part in (actual_area, actual_city) if part
+                ) or query.location
+            else:
+                address = str(address_data or "")
+                location = query.location
+
+            primary = item.get("primary_category") or {}
+            if isinstance(primary, dict):
+                category = str(primary.get("name") or "")
+            else:
+                category = str(primary or "")
+
+            if not category:
+                categories = item.get("categories") or []
+                category = (
+                    str(categories[0])
+                    if categories and isinstance(categories[0], str)
+                    else query.term
+                )
+
+            website = str(item.get("website") or "").strip()
+            source_url = str(
+                item.get("url") or item.get("short_url") or ""
+            ).strip()
+
+            out.append(Business(
+                name=name,
+                domain=normalize_domain(website),
+                website=website,
+                phone=", ".join(phones),
+                address=address,
+                location=location,
+                category=category,
+                rating=item.get("rating"),
+                review_count=item.get("ratings_count"),
+                has_website=bool(website),
+                external_id=f"reef_justdial:{business_id}",
+                source_url=source_url,
+                provider=self.key,
+                keyword=query.keyword(),
+                phone_lookup_available=phone_lookup_available,
+            ))
+
+        return out
+
+
 PROVIDERS: dict[str, DiscoveryProvider] = {
     p.key: p for p in (
         OpenStreetMap(),
@@ -1470,6 +1752,7 @@ PROVIDERS: dict[str, DiscoveryProvider] = {
         Serper(),
         ScavioMaps(),
         ScavioSearch(),
+        ReefJustdial(),
     )
 }
 
@@ -1839,6 +2122,14 @@ async def run_discovery(
                             report.known_companies += 1
                         company_ids[ident] = company_id
                     company_id = company_ids[ident]
+
+                    # Queue eligible Reef hidden-number listings. Enqueueing
+                    # is local SQLite work and never calls the paid API.
+                    if biz.provider == "reef_justdial" and biz.phone_lookup_available:
+                        from sellbird.phone_enrichment import enqueue_phone_lookup
+                        business_id = biz.external_id.removeprefix("reef_justdial:")
+                        enqueue_phone_lookup(state.db_path, company_id, business_id)
+
                     phrase = biz.keyword or query.keyword()
                     for code, value in zip(RANK_CODES, _rank_tuple(biz)):
                         if value is not None:
@@ -1915,6 +2206,8 @@ async def _upsert(state, biz: Business, query: DiscoveryQuery) -> tuple[str, boo
         if existing is None and external:
             existing = await state.get_company_by_external_id(external)
     if existing:
+        if biz.phone:
+            await state.merge_company_phone(existing.id, biz.phone)
         return existing.id, False
 
     company = Company(

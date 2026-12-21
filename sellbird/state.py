@@ -1,3 +1,4 @@
+import math
 """SQLite state manager. All of Sellbird's memory lives here.
 
 Concurrency: the DB runs in WAL mode (set persistently at init) so the
@@ -679,6 +680,21 @@ MIGRATIONS: list[str] = [
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, approved_at TIMESTAMP, posted_at TIMESTAMP);
     CREATE INDEX IF NOT EXISTS idx_social_posts_status ON social_posts(status, created_at);
     """,
+
+    # ── v24: concurrency-safe OpenAI daily cost reservations ──
+    """
+    CREATE TABLE IF NOT EXISTS openai_cost_reservations (
+        id TEXT PRIMARY KEY,
+        reserved_usd REAL NOT NULL CHECK (reserved_usd > 0),
+        status TEXT NOT NULL DEFAULT 'active'
+            CHECK (status IN ('active', 'released', 'settled')),
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_openai_reservations_day
+        ON openai_cost_reservations(created_at, status);
+    """,
+
 ]
 
 # The deal on a person (set_deal) and the agent's request log.
@@ -687,7 +703,7 @@ DEAL_TEXT_MAX = 300
 DEAL_NOTES_MAX = 4000
 AGENT_LOG_KEEP = 5000
 
-BRAIN_PROVIDERS = ("claude", "codex")
+BRAIN_PROVIDERS = ("claude", "codex", "openai_api")
 _USAGE_LOG_COLUMN = {"claude": "claude_calls", "codex": "codex_calls"}
 
 # When a company was last profiled: the newer of the explicit check stamp
@@ -815,6 +831,54 @@ class StateManager:
                             company.id = row[0]
                             break
         return company.id
+
+    async def merge_company_phone(
+        self,
+        company_id: str,
+        phone: str,
+    ) -> bool:
+        """Merge newly discovered phone numbers without replacing existing ones."""
+        import re
+
+        incoming = [x.strip() for x in (phone or "").split(",") if x.strip()]
+        if not incoming:
+            return False
+
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT phone FROM companies WHERE id = ?",
+                (company_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if not row:
+                return False
+
+            existing_raw = row[0] or ""
+            existing = [x.strip() for x in existing_raw.split(",") if x.strip()]
+
+            merged = list(existing)
+            seen = {
+                re.sub(r"\D", "", number)
+                for number in existing
+            }
+
+            for number in incoming:
+                digits = re.sub(r"\D", "", number)
+                if not digits or digits in seen:
+                    continue
+                merged.append(number)
+                seen.add(digits)
+
+            if merged == existing:
+                return False
+
+            await db.execute(
+                "UPDATE companies SET phone = ?, updated_at = ? WHERE id = ?",
+                (", ".join(merged), _utcnow().isoformat(), company_id),
+            )
+            await db.commit()
+            return True
 
     async def update_company_signals(
         self,
@@ -3453,6 +3517,61 @@ class StateManager:
                 rows = await cursor.fetchall()
                 return {row[0]: row[1] for row in rows}
 
+    async def reserve_openai_cost(self, amount_usd: float, daily_cap_usd: float) -> str | None:
+        """Atomically reserve budget before an OpenAI request.
+
+        Returns a reservation ID, or None when the cap would be exceeded.
+        Active reservations and recorded API costs both count against today's
+        UTC budget. Unknown or invalid amounts fail closed.
+        """
+        amount = float(amount_usd)
+        cap = float(daily_cap_usd)
+        if not (math.isfinite(amount) and amount > 0
+                and math.isfinite(cap) and cap > 0):
+            raise ValueError("OpenAI reservation and daily cap must be finite positive amounts.")
+
+        reservation_id = _new_id()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                """SELECT
+                     COALESCE((SELECT SUM(cost_usd) FROM usage_events
+                               WHERE provider = 'openai_api'
+                                 AND date(created_at) = date('now')), 0)
+                   + COALESCE((SELECT SUM(reserved_usd)
+                               FROM openai_cost_reservations
+                               WHERE status = 'active'
+                                 AND date(created_at) = date('now')), 0)"""
+            ) as cursor:
+                row = await cursor.fetchone()
+                committed = float(row[0] or 0.0)
+            if not math.isfinite(committed) or committed < 0:
+                await db.rollback()
+                raise RuntimeError("OpenAI committed usage is invalid; refusing reservation.")
+            if committed + amount > cap:
+                await db.rollback()
+                return None
+            await db.execute(
+                """INSERT INTO openai_cost_reservations
+                   (id, reserved_usd, status) VALUES (?, ?, 'active')""",
+                (reservation_id, amount),
+            )
+            await db.commit()
+        return reservation_id
+
+    async def release_openai_reservation(self, reservation_id: str) -> bool:
+        """Release a reservation only when the request is confirmed not sent."""
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                """UPDATE openai_cost_reservations
+                   SET status = 'released'
+                   WHERE id = ? AND status = 'active'""",
+                (reservation_id,),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
     # ── Usage Tracking ──
 
     async def get_usage_today(self, provider: str = "claude") -> int:
@@ -3499,6 +3618,7 @@ class StateManager:
         source: str = "result_json",
         created_at: str | None = None,
         provider: str = "claude",
+        reservation_id: str | None = None,
     ) -> bool:
         """Insert one usage row (one model within one brain call).
 
@@ -3507,7 +3627,12 @@ class StateManager:
         """
         if provider not in BRAIN_PROVIDERS:
             raise ValueError(f"unknown brain provider: {provider!r}")
+        if reservation_id and provider != "openai_api":
+            raise ValueError("A cost reservation can only settle an OpenAI API usage event.")
+
         async with self._connect() as db:
+            if reservation_id:
+                await db.execute("BEGIN IMMEDIATE")
             cursor = await db.execute(
                 """INSERT OR IGNORE INTO usage_events
                    (id, created_at, agent, task, session_id, request_key, model,
@@ -3524,6 +3649,21 @@ class StateManager:
                     int(num_turns or 0), 1 if is_error else 0, source, provider,
                 ),
             )
+            if reservation_id:
+                if cursor.rowcount != 1:
+                    await db.rollback()
+                    return False
+                settled = await db.execute(
+                    """UPDATE openai_cost_reservations
+                       SET status = 'settled'
+                       WHERE id = ? AND status = 'active'""",
+                    (reservation_id,),
+                )
+                if settled.rowcount != 1:
+                    await db.rollback()
+                    raise RuntimeError(
+                        "OpenAI usage was not committed: reservation is missing or already settled."
+                    )
             await db.commit()
             return cursor.rowcount > 0
 

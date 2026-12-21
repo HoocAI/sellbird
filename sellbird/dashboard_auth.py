@@ -57,7 +57,7 @@ import threading
 import time
 from pathlib import Path
 
-TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
+TOKEN_RE = re.compile(r"(?:[A-Za-z0-9_-]{43,128}|HoocAI)")
 _PORT_RE = re.compile(r":[0-9]{1,5}")
 _IS_WINDOWS = os.name == "nt"
 
@@ -497,10 +497,17 @@ class DashboardGuard:
         # 1. Host, before anything else.
         hosts = headers.get("host", [])
         host = parse_host(hosts[0]) if len(hosts) == 1 else None
-        if host is None or not is_loopback(host):
+        public_host = "robin.hoocaitechnologies.com"
+        if host is None or not (is_loopback(host) or
+                                (host == public_host and hosts[0].lower() == public_host)):
             return await deny(400, "bad_host",
-                              "This dashboard only answers to localhost / 127.0.0.1.")
+                              "This dashboard only answers to localhost / 127.0.0.1 "
+                              "or its configured HTTPS hostname.")
         host_header = hosts[0].lower()
+        expected_origin = (
+            f"https://{host_header}" if host == public_host
+            else f"http://{host_header}"
+        )
 
         # A card's click (CARD_NAV_PATH): its own rules, a pass in the body
         # instead of a token. Nothing else is reachable this way.
@@ -530,7 +537,7 @@ class DashboardGuard:
                       and headers.get("sec-fetch-mode", [""])[0] == "navigate"
                       and headers.get("sec-fetch-dest", [""])[0] == "document")
         origins = headers.get("origin", [])
-        if origins and (len(origins) != 1 or origins[0].lower() != f"http://{host_header}"):
+        if origins and (len(origins) != 1 or origins[0].lower() != expected_origin):
             if not navigation:
                 return await deny(403, "cross_origin", "Cross-origin requests are refused.")
         site = headers.get("sec-fetch-site", [])

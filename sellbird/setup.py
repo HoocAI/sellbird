@@ -184,12 +184,16 @@ async def _test_claude(brain: Brain) -> bool:
 
 
 def _ask_brain_config() -> BrainConfig:
-    """Ask which subscription Sellbird thinks with. Claude is the default."""
-    _print_sellbird("I think with an AI subscription you already pay for:")
-    print("    claude — your Claude plan, via Claude Code (default)")
-    print("    codex  — your ChatGPT plan, via the Codex CLI")
+    """Choose Sellbird's AI provider."""
+    _print_sellbird("Choose how Sellbird should think:")
+    print("    claude    — Claude subscription via Claude Code")
+    print("    codex     — ChatGPT subscription via Codex CLI")
+    print("    openai_api — OpenAI API, pay per token (daily cap: $5)")
     while True:
-        provider = _ask("Which one? (claude/codex)", default="claude").lower()
+        provider = _ask(
+            "Which provider? (claude/codex/openai_api)",
+            default="claude",
+        ).strip().lower()
         if provider == "codex":
             from sellbird.codex import CodexError, require_supported_platform
             try:
@@ -197,13 +201,18 @@ def _ask_brain_config() -> BrainConfig:
             except CodexError as e:
                 print(f"    ({e})")
                 continue
-        if provider in ("claude", "codex"):
+        if provider in ("claude", "codex", "openai_api"):
             break
-        print("    (type claude or codex)")
+        print("    (type claude, codex, or openai_api)")
+
+    if provider == "openai_api":
+        return BrainConfig(provider="openai_api", model="gpt-6.1-sol")
+
     if provider == "codex":
         from sellbird.codex import SUGGESTED_MODEL
-        print(f"    {SUGGESTED_MODEL} is the Codex model Sellbird has verified as text-only")
-        print("    (no code-execution tools). Press Enter to use it, or type another.")
+        print(f"    {SUGGESTED_MODEL} is the suggested Codex model.")
+        print("    Press Enter to use it, or type another.")
+
     while True:
         if provider == "codex":
             model = _ask("Model", default=SUGGESTED_MODEL, required=False)
@@ -212,7 +221,7 @@ def _ask_brain_config() -> BrainConfig:
         try:
             return BrainConfig(provider=provider, model=model)
         except ValidationError:
-            print("    (that doesn't look like a model name — try again or leave blank)")
+            print("    (invalid model name — try again or leave blank)")
 
 
 async def _test_instantly(api_key: str) -> bool:
@@ -294,12 +303,56 @@ class SetupWizard:
         await self._print_summary()
 
     async def _check_prerequisites(self):
-        """Pick the brain provider and verify its CLI is installed and working."""
+        """Choose and verify the configured brain provider."""
         self.brain_config = _ask_brain_config()
-        if self.brain_config.provider == "codex":
+        if self.brain_config.provider == "openai_api":
+            await self._check_openai_api()
+        elif self.brain_config.provider == "codex":
             await self._check_codex()
         else:
             await self._check_claude()
+
+    async def _check_openai_api(self):
+        """Verify OpenAI key/model access with an auth-only GET; never infer."""
+        import httpx
+
+        existing = _read_env_file().get("OPENAI_API_KEY", "").strip()
+        if existing:
+            print("\\n  An OpenAI API key is already configured.")
+            keep = _ask_yes_no("Keep the existing key?", default=True)
+            api_key = existing if keep else _ask(
+                "OpenAI API key (input hidden)", secret=True
+            )
+        else:
+            api_key = _ask("OpenAI API key (input hidden)", secret=True)
+
+        if not api_key:
+            _print_sellbird("An OpenAI API key is required. Setup cannot continue.")
+            raise SystemExit(1)
+
+        print("  Checking OpenAI API authentication and model access...", end=" ", flush=True)
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.get(
+                    "https://api.openai.com/v1/models/gpt-6.1-sol",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+        except Exception:
+            print("✗ Connection failed")
+            _print_sellbird("Could not reach the OpenAI API. No inference was sent.")
+            raise SystemExit(1)
+
+        if response.status_code != 200:
+            print(f"✗ HTTP {response.status_code}")
+            _print_sellbird(
+                "OpenAI authentication or model access failed. "
+                "Check the API key and model permissions. No inference was sent."
+            )
+            raise SystemExit(1)
+
+        self.env_vars["OPENAI_API_KEY"] = api_key
+        print("✓ Authenticated; model access confirmed (no inference)")
+        self._check_python_packages()
 
     async def _check_claude(self):
         # Check Claude CLI
@@ -478,10 +531,18 @@ class SetupWizard:
         _print_sellbird("I can either crawl your website and figure it out myself,")
         _print_sellbird("or you can tell me the basics manually.\n")
 
-        method = _ask(
-            "Train from website URL or enter manually? (url/manual)",
-            default="url",
-        ).lower()
+        if self.brain_config.provider == "openai_api":
+            _print_sellbird(
+                "OpenAI inference is disabled during setup to prevent paid calls "
+                "before the usage safeguards are verified."
+            )
+            _print_sellbird("Please enter product details manually for this setup.")
+            method = "manual"
+        else:
+            method = _ask(
+                "Train from website URL or enter manually? (url/manual)",
+                default="url",
+            ).lower()
 
         if method in ("url", "u", "website"):
             url = _ask("Your product's website URL (e.g. https://yourcompany.com)")
@@ -926,10 +987,18 @@ class SetupWizard:
 """)
 
         # Show what's configured
+        if self.brain_config.provider == "openai_api":
+            brain_check = ("OpenAI API key/model access", bool(
+                self.env_vars.get("OPENAI_API_KEY")
+                or _read_env_file().get("OPENAI_API_KEY")
+            ))
+        elif self.brain_config.provider == "codex":
+            brain_check = ("Codex CLI (ChatGPT plan)", _check_codex_cli())
+        else:
+            brain_check = ("Claude Code CLI", _check_claude_cli())
+
         checks = {
-            ("Codex CLI (ChatGPT plan)" if self.brain_config.provider == "codex"
-             else "Claude Code CLI"): (_check_codex_cli() if self.brain_config.provider == "codex"
-                                      else _check_claude_cli()),
+            brain_check[0]: brain_check[1],
             "Instantly API": bool(self.env_vars.get("INSTANTLY_API_KEY")),
             "LinkedIn": bool(self.env_vars.get("LINKEDIN_EMAIL")),
             "Cloudflare Crawl": bool(self.env_vars.get("CLOUDFLARE_ACCOUNT_ID")),

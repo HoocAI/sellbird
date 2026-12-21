@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import unicodedata
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import date as _date, time as _time
@@ -678,6 +679,7 @@ class QuietHoursConfig(BaseModel):
 
 class UsageConfig(BaseModel):
     max_daily_claude_percent: float = 80.0
+    max_daily_openai_cost_usd: float = 5.0
     heartbeat_interval_minutes: int = 15
     quiet_hours: QuietHoursConfig = QuietHoursConfig()
 
@@ -688,6 +690,13 @@ class UsageConfig(BaseModel):
             raise ValueError("max_daily_claude_percent must be between 0 and 100")
         return v
 
+    @field_validator("max_daily_openai_cost_usd")
+    @classmethod
+    def _valid_openai_daily_cap(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("max_daily_openai_cost_usd must be finite and greater than 0")
+        return v
+
     @field_validator("heartbeat_interval_minutes")
     @classmethod
     def _valid_interval(cls, v: int) -> int:
@@ -696,7 +705,7 @@ class UsageConfig(BaseModel):
         return v
 
 
-BRAIN_PROVIDERS = ("claude", "codex")
+BRAIN_PROVIDERS = ("claude", "codex", "openai_api")
 CODEX_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 # Model names are passed to a CLI, so they must look like a model name and
@@ -936,6 +945,7 @@ class EnvConfig(BaseModel):
     serper_api_key: str = ""
     scavio_api_key: str = ""
     tinyfish_api_key: str = ""
+    reef_api_key: str = ""
     reoon_api_key: str = ""
     zerobounce_api_key: str = ""
     # Native mail providers (channels.email.provider: gmail | smtp)
@@ -954,6 +964,7 @@ class EnvConfig(BaseModel):
     m365_tenant_id: str = ""
     # Optional: only used when compliance.precleared.enabled is true.
     precleared_api_key: str = ""
+    openai_api_key: str = ""
 
 
 def _format_validation_error(e: ValidationError) -> str:
@@ -1082,6 +1093,7 @@ def load_env() -> EnvConfig:
         serper_api_key=os.getenv("SERPER_API_KEY", "").strip(),
         scavio_api_key=os.getenv("SCAVIO_API_KEY", "").strip(),
         tinyfish_api_key=os.getenv("TINYFISH_API_KEY", "").strip(),
+        reef_api_key=os.getenv("REEF_API_KEY", "").strip(),
         reoon_api_key=os.getenv("REOON_API_KEY", "").strip(),
         zerobounce_api_key=os.getenv("ZEROBOUNCE_API_KEY", "").strip(),
         gmail_client_id=os.getenv("GMAIL_CLIENT_ID", "").strip(),
@@ -1097,6 +1109,7 @@ def load_env() -> EnvConfig:
         m365_client_id=os.getenv("M365_CLIENT_ID", "").strip(),
         m365_tenant_id=os.getenv("M365_TENANT_ID", "").strip(),
         precleared_api_key=os.getenv("PRECLEARED_API_KEY", "").strip(),
+        openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
     )
     return env
 

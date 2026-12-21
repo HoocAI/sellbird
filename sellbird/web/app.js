@@ -1919,6 +1919,32 @@ function emailTag(p) {
 function quotaCardHtml(data) {
   const provider = data && data.quota_provider;
   if (!provider) return '';
+
+  if (provider === 'openai_api') {
+    const b = data.openai_budget;
+    let html = '<h2>OpenAI API Daily Budget</h2>';
+    if (!b || b.error || !Number.isFinite(Number(b.daily_cap_usd)) || Number(b.daily_cap_usd) <= 0) {
+      return html + '<p class="muted">OpenAI budget data is unavailable. The spend guard remains separate from this dashboard display.</p>';
+    }
+    const cap = Number(b.daily_cap_usd);
+    const spend = Number(b.spend_usd) || 0;
+    const reserved = Number(b.reserved_usd) || 0;
+    const remaining = Number(b.remaining_usd);
+    const committed = spend + reserved;
+    const pct = Math.min(100, Math.max(0, committed / cap * 100));
+    const color = pct >= 80 ? 'yellow' : 'green';
+    return html +
+      '<div class="progress-wrap">' +
+        '<div class="progress-label"><span class="text">Daily limit · UTC</span>' +
+        '<span class="pct">$' + committed.toFixed(2) + ' / $' + cap.toFixed(2) + '</span></div>' +
+        '<div class="progress-bar"><div class="progress-fill ' + color +
+        '" style="width:' + pct + '%"></div></div>' +
+      '</div>' +
+      '<p class="muted">Recorded spend: $' + spend.toFixed(4) +
+      ' · Active reservations: $' + reserved.toFixed(2) +
+      ' · Remaining: $' + (Number.isFinite(remaining) ? remaining : 0).toFixed(2) + '</p>';
+  }
+
   const title = provider === 'codex' ? 'Codex (ChatGPT plan) Quota' : 'Claude Subscription Quota';
   let html = '<h2>' + escHtml(title) + '</h2>';
   if (!data.quota || !Object.keys(data.quota).length) {
@@ -1955,7 +1981,7 @@ async function loadUsage() {
   quotaEl.style.display = qHtml ? 'block' : 'none';
 
   // Totals cards — usage-first (calls is the headline; tokens as chips).
-  // No dollars: on a subscription plan usage isn't billed per token.
+  // OpenAI API billing is shown separately in its daily budget card.
   const t = data.totals || {};
   const card = (label, p) => {
     p = p || {};
@@ -2522,8 +2548,225 @@ async function sendingToggle(action) {
   loadOutbox();
 }
 
+
 const COMPANIES_PER_PAGE = 50;
 let _companiesPage = 0;
+let _companyFiltersOpen = false;
+let _companyFilters = { search: '', phone: 'all', email: 'all', reach: 'all', people: 'all', locationCountry: 'all', locationState: 'all', locationCity: 'all' };
+
+
+const _indiaStates = [
+  'Andhra Pradesh','Arunachal Pradesh','Assam','Bihar','Chhattisgarh','Goa',
+  'Gujarat','Haryana','Himachal Pradesh','Jharkhand','Karnataka','Kerala',
+  'Madhya Pradesh','Maharashtra','Manipur','Meghalaya','Mizoram','Nagaland',
+  'Odisha','Punjab','Rajasthan','Sikkim','Tamil Nadu','Telangana','Tripura',
+  'Uttar Pradesh','Uttarakhand','West Bengal','Delhi','Jammu and Kashmir'
+];
+
+const _indiaCityState = {
+  'noida':'Uttar Pradesh','greater noida':'Uttar Pradesh',
+  'ghaziabad':'Uttar Pradesh','gurgaon':'Haryana','gurugram':'Haryana',
+  'delhi':'Delhi','new delhi':'Delhi','lucknow':'Uttar Pradesh',
+  'kanpur':'Uttar Pradesh','agra':'Uttar Pradesh','varanasi':'Uttar Pradesh',
+  'meerut':'Uttar Pradesh','jaipur':'Rajasthan','mumbai':'Maharashtra',
+  'pune':'Maharashtra','nagpur':'Maharashtra','bengaluru':'Karnataka',
+  'bangalore':'Karnataka','hyderabad':'Telangana','chennai':'Tamil Nadu',
+  'ahmedabad':'Gujarat','surat':'Gujarat','vadodara':'Gujarat',
+  'kolkata':'West Bengal','kochi':'Kerala','cochin':'Kerala',
+  'thiruvananthapuram':'Kerala','chandigarh':'Chandigarh',
+  'jalandhar':'Punjab','ludhiana':'Punjab','amritsar':'Punjab',
+  'indore':'Madhya Pradesh','bhopal':'Madhya Pradesh','patna':'Bihar',
+  'ranchi':'Jharkhand','bhubaneswar':'Odisha','guwahati':'Assam',
+  'visakhapatnam':'Andhra Pradesh','vijayawada':'Andhra Pradesh',
+  'coimbatore':'Tamil Nadu','madurai':'Tamil Nadu','dehradun':'Uttarakhand',
+  'faridabad':'Haryana','sonipat':'Haryana','panipat':'Haryana'
+};
+
+const _countryAliases = {
+  'india':'India',
+  'uae':'United Arab Emirates',
+  'united arab emirates':'United Arab Emirates',
+  'usa':'United States','us':'United States',
+  'united states':'United States',
+  'united states of america':'United States',
+  'uk':'United Kingdom','united kingdom':'United Kingdom',
+  'singapore':'Singapore','canada':'Canada','australia':'Australia'
+};
+
+function companyLocationParts(c) {
+  const parts = String(c.location || '').split(',').map(x => x.trim()).filter(Boolean);
+  const lower = parts.map(x => x.toLowerCase());
+
+  let country = '';
+  for (const part of lower) {
+    if (_countryAliases[part]) country = _countryAliases[part];
+  }
+
+  const knownUae = ['dubai','abu dhabi','sharjah','ajman','ras al khaimah','fujairah'];
+  const knownUs = ['california','texas','new york','florida','washington',
+                   'massachusetts','illinois','new jersey','virginia'];
+
+  if (!country && lower.some(x => knownUae.includes(x))) country = 'United Arab Emirates';
+  if (!country && lower.some(x => knownUs.includes(x))) country = 'United States';
+
+  let state = _indiaStates.find(x => lower.includes(x.toLowerCase())) || '';
+
+  let cityParts = parts.slice();
+  if (cityParts.length && _countryAliases[cityParts[cityParts.length - 1].toLowerCase()]) {
+    cityParts.pop();
+  }
+
+  let city = cityParts.length ? cityParts[cityParts.length - 1] : '';
+  if (state && city.toLowerCase() === state.toLowerCase()) {
+    city = cityParts.length > 1 ? cityParts[cityParts.length - 2] : '';
+  }
+
+  if (!state) state = _indiaCityState[city.toLowerCase()] || '';
+
+  if (!country && (state || _indiaCityState[city.toLowerCase()])) {
+    country = 'India';
+  }
+
+  // For formats such as "City, State, Country", use the middle segment.
+  if (!state && cityParts.length >= 3) {
+    state = cityParts[cityParts.length - 2];
+  }
+
+  return { country, state, city };
+}
+
+function companyLocationOptions(key) {
+  const partKey = {
+    locationCountry: 'country',
+    locationState: 'state',
+    locationCity: 'city'
+  }[key];
+
+  const values = [...new Set(
+    _companies.map(c => companyLocationParts(c)[partKey]).filter(Boolean)
+  )].sort((a, b) => a.localeCompare(b));
+
+  const label = key === 'locationCountry' ? 'countries' :
+                key === 'locationState' ? 'states' : 'cities';
+
+  return [['all', 'All ' + label], ...values.map(v => [v, v])];
+}
+
+function companyLocationFilterSelect(key, label) {
+  return companyFilterSelect(
+    key, label, _companyFilters[key] || 'all', companyLocationOptions(key)
+  );
+}
+
+function companyHasPhone(c) {
+  return !!String([c.phone || '', c.prospect_phones || ''].join(',')).trim()
+    .replace(/[,;\s]/g, '');
+}
+
+function companyHasEmail(c) {
+  return !!String(c.prospect_emails || '').trim();
+}
+
+function filteredCompanies() {
+  const f = _companyFilters;
+  const q = String(f.search || '').toLowerCase().trim();
+
+  return _companies.filter(c => {
+    const hasPhone = companyHasPhone(c);
+    const hasEmail = companyHasEmail(c);
+    const hasPeople = Number(c.contact_count || 0) > 0;
+    const loc = companyLocationParts(c);
+
+    if (_companyFilters.locationCountry !== 'all' && loc.country !== _companyFilters.locationCountry) return false;
+    if (_companyFilters.locationState !== 'all' && loc.state !== _companyFilters.locationState) return false;
+    if (_companyFilters.locationCity !== 'all' && loc.city !== _companyFilters.locationCity) return false;
+
+    if (q) {
+      const haystack = [
+        c.name, c.domain, c.website, c.location, c.industry,
+        c.phone, c.prospect_phones, c.prospect_emails
+      ].join(' ').toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+
+    if (f.phone === 'yes' && !hasPhone) return false;
+    if (f.phone === 'no' && hasPhone) return false;
+    if (f.email === 'yes' && !hasEmail) return false;
+    if (f.email === 'no' && hasEmail) return false;
+    if (f.people === 'yes' && !hasPeople) return false;
+    if (f.people === 'no' && hasPeople) return false;
+
+    if (f.reach === 'both' && !(hasPhone && hasEmail)) return false;
+    if (f.reach === 'either' && !(hasPhone || hasEmail)) return false;
+    if (f.reach === 'phone' && !(hasPhone && !hasEmail)) return false;
+    if (f.reach === 'email' && !(hasEmail && !hasPhone)) return false;
+    if (f.reach === 'neither' && (hasPhone || hasEmail)) return false;
+
+    return true;
+  });
+}
+
+function companyFilterSelect(id, label, value, options) {
+  return '<label class="field-label" style="display:flex;flex-direction:column;gap:5px">' +
+    '<span>' + label + '</span><select id="' + id + '" class="form-input" onchange="updateCompanyFilter(\'' +
+    id + '\',this.value)">' +
+    options.map(o => '<option value="' + o[0] + '"' + (value === o[0] ? ' selected' : '') +
+      '>' + o[1] + '</option>').join('') + '</select></label>';
+}
+
+function updateCompanyFilter(key, value) {
+  _companyFilters[key] = value;
+  _companiesPage = 0;
+  renderCompaniesPage(0);
+}
+
+function clearCompanyFilters() {
+  _companyFilters = { search: '', phone: 'all', email: 'all', reach: 'all', people: 'all', locationCountry: 'all', locationState: 'all', locationCity: 'all' };
+  _companiesPage = 0;
+  renderCompaniesPage(0);
+}
+
+function downloadFilteredCompanies(all) {
+  const rows = all ? _companies : filteredCompanies();
+  if (!rows.length) {
+    showToast('No companies to download.', 'error');
+    return;
+  }
+
+  const columns = [
+    ['Company', c => c.name || c.domain || ''],
+    ['Phone', c => [c.phone || '', c.prospect_phones || ''].filter(Boolean).join('; ')],
+    ['Email', c => c.prospect_emails || ''],
+    ['Website', c => c.website || (c.domain ? 'https://' + c.domain : '')],
+    ['Industry', c => c.industry || ''],
+    ['Location', c => c.location || ''],
+    ['City', c => companyLocationParts(c).city],
+    ['State', c => companyLocationParts(c).state],
+    ['Country', c => companyLocationParts(c).country],
+    ['Contacts', c => c.contact_count || 0],
+    ['Fit', c => c.fit ?? ''],
+    ['Status', c => c.register_status || ''],
+    ['Source', c => c.source || ''],
+    ['Added', c => c.created_at || '']
+  ];
+
+  const csvCell = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+  const csv = [
+    columns.map(c => csvCell(c[0])).join(','),
+    ...rows.map(r => columns.map(c => csvCell(c[1](r))).join(','))
+  ].join('\r\n');
+
+  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = all ? 'sellbird-all-companies.csv' : 'sellbird-filtered-companies.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast('Downloaded ' + rows.length + ' companies.', 'success');
+}
 
 async function loadCompanies() {
   companyDrill = false;
@@ -2542,43 +2785,107 @@ async function loadCompanies() {
 
 function renderCompaniesPage(page) {
   const el = document.getElementById('companies-list');
-  const data = _companies;
-  const pages = Math.max(1, Math.ceil(data.length / COMPANIES_PER_PAGE));
+  const all = filteredCompanies();
+  const pages = Math.max(1, Math.ceil(all.length / COMPANIES_PER_PAGE));
   _companiesPage = Math.min(Math.max(0, page), pages - 1);
   const start = _companiesPage * COMPANIES_PER_PAGE;
-  let html = '<div class="table-card"><table class="nowrap"><thead><tr><th>Company</th>' +
-    '<th title="Company fit, 0-100: sector, decision maker, reachability, buying signal. Hover a score for why.">Fit</th>' +
-    '<th title="Hover a status for why the company was or wasn\'t contacted">Status</th>' +
-    '<th>Industry</th><th>Location</th><th class="num">Contacts</th><th>Added</th></tr></thead><tbody>';
-  data.slice(start, start + COMPANIES_PER_PAGE).forEach((c, j) => {
-    const i = start + j;
+  const data = all.slice(start, start + COMPANIES_PER_PAGE);
+
+  const panel = _companyFiltersOpen
+    ? '<div class="card" style="margin-bottom:14px">' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">' +
+      '<label class="field-label" style="display:flex;flex-direction:column;gap:5px">' +
+      '<span>Search companies</span><input class="form-input" id="company-filter-search" ' +
+      'placeholder="Name, website, phone, email..." value="' + escHtml(_companyFilters.search) +
+      '" oninput="updateCompanyFilter(\'search\',this.value)"></label>' +
+      companyFilterSelect('phone', 'Phone number', _companyFilters.phone,
+        [['all','All companies'],['yes','Has phone'],['no','No phone']]) +
+      companyFilterSelect('email', 'Email address', _companyFilters.email,
+        [['all','All companies'],['yes','Has email'],['no','No email']]) +
+      companyFilterSelect('reach', 'Contactability', _companyFilters.reach,
+        [['all','Any contactability'],['both','Phone + Email'],['either','Phone or Email'],['phone','Phone only'],['email','Email only'],['neither','Neither']]) +
+      companyFilterSelect('people', 'People found', _companyFilters.people,
+        [['all','All companies'],['yes','Has people'],['no','No people']]) +
+      companyLocationFilterSelect('locationCountry', 'Country') +
+      companyLocationFilterSelect('locationState', 'State') +
+      companyLocationFilterSelect('locationCity', 'City') +
+      '</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">' +
+      '<button class="btn btn-secondary btn-sm" onclick="clearCompanyFilters()">Clear filters</button>' +
+      '<button class="btn btn-primary btn-sm" onclick="downloadFilteredCompanies(false)">Download filtered CSV</button>' +
+      '</div></div>'
+    : '';
+
+  let html = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
+    '<button class="btn btn-secondary btn-sm" onclick="_companyFiltersOpen=!_companyFiltersOpen;renderCompaniesPage(0)">' +
+    '<svg class="icon" aria-hidden="true"><use href="#i-filter"/></svg> Filters ' +
+    (_companyFiltersOpen ? '▲' : '▼') + '</button>' +
+    '<span class="muted">' + all.length + ' matching / ' + _companies.length + ' companies</span>' +
+    '<span style="flex:1"></span>' +
+    '<button class="btn btn-secondary btn-sm" onclick="downloadFilteredCompanies(false)">Download filtered</button>' +
+    '<button class="btn btn-ghost btn-sm" onclick="downloadFilteredCompanies(true)">Download all</button>' +
+    '</div>' + panel;
+
+  if (!all.length) {
+    el.innerHTML = html + '<div class="card muted">No companies match these filters. Try clearing some filters.</div>';
+    return;
+  }
+
+  html += '<div class="table-card"><table class="nowrap"><thead><tr><th>Company</th>' +
+    '<th title="Company fit, 0-100">Fit</th><th>Status</th><th>Industry</th><th>Location</th>' +
+    '<th>Phone</th><th>Email</th><th class="num">Contacts</th><th>Added</th></tr></thead><tbody>';
+
+  data.forEach(c => {
+    const i = _companies.indexOf(c);
     const website = c.website || (c.domain ? 'https://' + c.domain : '');
     const domain = safeHref(website)
       ? '<a href="' + safeHref(website) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' +
         escHtml(c.domain || website.replace(/^https?:\/\//i, '')) + '</a>'
-      : escHtml(c.domain);
+      : escHtml(c.domain || '');
+
+    const phones = [c.phone || '', c.prospect_phones || ''].filter(Boolean)
+      .join(',').split(',').map(n => n.trim()).filter(Boolean);
+    const phoneHtml = phones.length
+      ? phones.map(n => '<div style="white-space:nowrap"><a href="tel:' + encodeURIComponent(n) +
+        '" onclick="event.stopPropagation()">' + escHtml(n) + '</a></div>').join('')
+      : '<span class="muted">—</span>';
+
+    const emails = String(c.prospect_emails || '').split(',').map(e => e.trim()).filter(Boolean);
+    const emailHtml = emails.length
+      ? emails.map(e => '<div><a href="mailto:' + encodeURIComponent(e) +
+        '" onclick="event.stopPropagation()">' + escHtml(e) + '</a></div>').join('')
+      : '<span class="muted">—</span>';
+
     html += '<tr class="rowlink">' +
-      '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' + i +
-        ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
-        '<span class="cell-sub">' + domain + '</span></div></td>' +
+      '<td><div class="cell-stack"><span class="cell-main"><a class="rowmain" href="#companies" onclick="showCompanyContacts(' +
+      i + ');return false">' + escHtml(c.name || c.domain || 'Unnamed') + '</a></span>' +
+      '<span class="cell-sub">' + domain + '</span></div></td>' +
       '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
-        (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
+      (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
       '<td title="' + escHtml(c.register_why || '') + '">' + escHtml(c.register_status || '') + '</td>' +
       '<td>' + (c.industry ? '<span class="tag">' + escHtml(c.industry) + '</span>' : '') + '</td>' +
-      '<td>' + escHtml(c.location) + '</td>' +
+      '<td>' + escHtml(c.location || '') + '</td>' +
+      '<td>' + phoneHtml + '</td><td>' + emailHtml + '</td>' +
       '<td class="num">' + (c.contact_count || 0) + '</td>' +
       '<td class="muted">' + relTime(c.created_at) + '</td></tr>';
   });
+
   const pager = pages > 1
     ? ' &nbsp; <button class="btn btn-ghost btn-sm" ' + (_companiesPage === 0 ? 'disabled ' : '') +
-        'onclick="renderCompaniesPage(' + (_companiesPage - 1) + ')">&larr; Prev</button> ' +
+      'onclick="renderCompaniesPage(' + (_companiesPage - 1) + ')">&larr; Prev</button> ' +
       'Page ' + (_companiesPage + 1) + ' of ' + pages +
       ' <button class="btn btn-ghost btn-sm" ' + (_companiesPage >= pages - 1 ? 'disabled ' : '') +
-        'onclick="renderCompaniesPage(' + (_companiesPage + 1) + ')">Next &rarr;</button>'
-    : '';
+      'onclick="renderCompaniesPage(' + (_companiesPage + 1) + ')">Next &rarr;</button>' : '';
+
   el.innerHTML = html + '</tbody></table></div>' +
-    '<div class="table-foot">' + (start + 1) + '–' + Math.min(start + COMPANIES_PER_PAGE, data.length) +
-    ' of ' + data.length + ' compan' + (data.length === 1 ? 'y' : 'ies') + pager + '</div>';
+    '<div class="table-foot">' + (start + 1) + '–' + Math.min(start + COMPANIES_PER_PAGE, all.length) +
+    ' of ' + all.length + ' matching companies' + pager + '</div>';
+
+  // Keep the search cursor in place while results refresh.
+  const search = document.getElementById('company-filter-search');
+  if (search && _companyFiltersOpen) {
+    search.focus();
+    search.setSelectionRange(search.value.length, search.value.length);
+  }
 }
 
 // Basic facts about one company, above its contacts: where it came from,

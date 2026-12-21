@@ -295,6 +295,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     env = load_env()
     state = StateManager()
     brain = Brain(state, config.brain)
+    brain.openai_daily_cap_usd = config.usage.max_daily_openai_cost_usd
     logger.info(
         f"Thinking with {brain.provider_label}"
         + (f" ({brain.model})" if brain.model else "")

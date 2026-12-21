@@ -228,6 +228,22 @@ def test_loopback_hosts_are_accepted(env, host):
         assert r.status_code == 200, host
 
 
+def test_configured_https_hostname_is_accepted(env):
+    with TestClient(dash.app, base_url=ORIGIN) as c:
+        headers = {
+            "Host": "robin.hoocaitechnologies.com",
+            "Origin": "https://robin.hoocaitechnologies.com",
+            "Authorization": f"Bearer {env['token']}",
+        }
+        assert c.get("/api/companies", headers=headers).status_code == 200
+        assert c.get("/api/companies", headers={
+            **headers, "Origin": "https://evil.example"
+        }).status_code == 403
+        assert c.get("/api/companies", headers={
+            **headers, "Origin": "http://robin.hoocaitechnologies.com"
+        }).status_code == 403
+
+
 async def _raw(headers, method="GET", path="/api/companies", body=b""):
     """Drive the ASGI app directly, for header shapes clients won't send."""
     sent = []

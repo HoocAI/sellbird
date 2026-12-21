@@ -808,7 +808,9 @@ async def _offer_brain():
     config = load_config()
     state = _state()
     await state.init_db()
-    return Brain(state, config.brain), state, config
+    brain = Brain(state, config.brain)
+    brain.openai_daily_cap_usd = config.usage.max_daily_openai_cost_usd
+    return brain, state, config
 
 
 @app.get("/api/offer")
@@ -974,7 +976,14 @@ async def get_companies():
     """Companies with contact counts, fit score and register status, best fit first."""
     rows = await query_db("""
         SELECT c.*,
-            (SELECT COUNT(*) FROM prospects p WHERE p.company_id = c.id) as contact_count
+            (SELECT COUNT(*) FROM prospects p
+             WHERE p.company_id = c.id) as contact_count,
+            (SELECT COUNT(DISTINCT LOWER(TRIM(p.email))) FROM prospects p
+             WHERE p.company_id = c.id AND p.email IS NOT NULL AND TRIM(p.email) != '') as email_count,
+            (SELECT GROUP_CONCAT(DISTINCT TRIM(p.email)) FROM prospects p
+             WHERE p.company_id = c.id AND p.email IS NOT NULL AND TRIM(p.email) != '') as prospect_emails,
+            (SELECT GROUP_CONCAT(DISTINCT TRIM(p.phone)) FROM prospects p
+             WHERE p.company_id = c.id AND p.phone IS NOT NULL AND TRIM(p.phone) != '') as prospect_phones
         FROM companies c ORDER BY c.created_at DESC
     """)
     try:
@@ -1406,8 +1415,46 @@ async def get_usage():
     except Exception as e:
         logger.debug("Quota lookup failed: %s", e)
 
+    openai_budget = None
+    if provider == "openai_api":
+        try:
+            from sellbird.config import load_config
+            usage_config = load_config(str(_resolve_config_file())).usage
+            spend_rows = await query_db(
+                "SELECT COALESCE(SUM(cost_usd), 0) AS spend_usd "
+                "FROM usage_events WHERE provider = 'openai_api' "
+                "AND date(created_at) = date('now')"
+            )
+            reservation_rows = await query_db(
+                "SELECT COALESCE(SUM(reserved_usd), 0) AS reserved_usd "
+                "FROM openai_cost_reservations "
+                "WHERE status = 'active' AND date(created_at) = date('now')"
+            )
+            if not spend_rows or not reservation_rows:
+                raise RuntimeError("OpenAI usage or reservation accounting query failed")
+            spend = float(spend_rows[0]["spend_usd"] or 0)
+            reserved = float(reservation_rows[0]["reserved_usd"] or 0)
+            cap = float(usage_config.max_daily_openai_cost_usd)
+            import math
+            if (
+                not all(math.isfinite(v) for v in (spend, reserved, cap))
+                or spend < 0 or reserved < 0 or cap <= 0
+            ):
+                raise RuntimeError("OpenAI budget accounting returned invalid values")
+            openai_budget = {
+                "daily_cap_usd": cap,
+                "spend_usd": spend,
+                "reserved_usd": reserved,
+                "remaining_usd": max(0.0, cap - spend - reserved),
+                "accounting_day_timezone": "UTC",
+            }
+        except Exception:
+            logger.exception("Could not load OpenAI daily budget for dashboard")
+            openai_budget = {"error": "OpenAI budget data is unavailable"}
+
     return {
         "provider": provider,
+        "openai_budget": openai_budget,
         "quota": quota,
         # Whose quota this is, even when it couldn't be read, so the UI shows
         # "unavailable" for the active provider instead of hiding the gauge.

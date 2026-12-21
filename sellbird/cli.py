@@ -679,11 +679,9 @@ def cmd_discover(args):
         report = await run_discovery(state, config, args.provider, queries,
                                      max_spend=args.max_spend, dry_run=True)
         print(f"\n  {len(queries)} queries via {PROVIDERS[args.provider].label}")
-        for q in queries[:8]:
-            print(f"    - {q.keyword()}" + ("" if q.coordinate else
+        for i, q in enumerate(queries, 1):
+            print(f"    {i:2}. {q.keyword()}" + ("" if q.coordinate else
                   "   (no coordinates — add icp.geo_coordinates for radius search)"))
-        if len(queries) > 8:
-            print(f"    ... and {len(queries) - 8} more")
         print(f"\n  Estimated cost: ${report.estimated_cost:.4f}"
               f"   (cap: ${args.max_spend:.2f})")
 

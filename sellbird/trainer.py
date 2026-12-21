@@ -459,6 +459,8 @@ class Trainer:
         self.brain_config = brain_config or load_brain_config()
         self.state = StateManager()
         self.brain = Brain(self.state, self.brain_config)
+        from sellbird.config import load_config
+        self.brain.openai_daily_cap_usd = load_config().usage.max_daily_openai_cost_usd
         self.scraped_pages: dict[str, str] = {}
 
     async def train(

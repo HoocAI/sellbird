@@ -16,7 +16,7 @@ from sellbird.fit import company_fit, current_roles
 from sellbird.gate import do_not_contact_match
 
 COLUMNS = [
-    "company", "website", "sector", "area", "fit", "why_selected",
+    "company", "phone", "website", "sector", "area", "fit", "why_selected",
     "status", "why_not_contacted", "contacts", "contact_form", "hiring",
     "found_via", "first_found",
 ]
@@ -138,6 +138,7 @@ async def build_register(query_db, config, company_id: str | None = None) -> lis
             "id": cid,
             "fit_reasons": reasons,
             "company": c.get("name") or c.get("domain") or "",
+            "phone": c.get("phone") or "",
             "website": c.get("website") or (f"https://{c['domain']}" if c.get("domain") else ""),
             "sector": sector,
             "area": area,

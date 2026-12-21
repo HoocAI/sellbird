@@ -8,6 +8,7 @@ other one.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -40,7 +41,7 @@ _NON_RETRYABLE_PATTERNS = (
 )
 
 
-PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex"}
+PROVIDER_LABELS = {"claude": "Claude", "codex": "Codex", "openai_api": "OpenAI API"}
 
 # Settings key holding the brain's last health transition, for `sellbird
 # status` and the dashboard: {"provider", "status": "ok"|"paused", "reason",
@@ -57,6 +58,10 @@ PROVIDER_RECHECK_SECONDS = 1800
 # After Codex reports the plan's usage limit, stop calling it (and keep the
 # budget gate closed) for this long.
 USAGE_LIMIT_PAUSE_SECONDS = 3600
+
+# OpenAI API request limits. The reservation covers the maximum possible
+# Standard-tier cost under these input/output bounds.
+
 
 
 def parse_brain_status(raw: str) -> dict:
@@ -112,7 +117,14 @@ class Brain:
         self.config = brain_config or BrainConfig()
         self.provider = self.config.provider
         self.model = self.config.model
+        if self.provider == "openai_api" and not self.model:
+            self.model = "gpt-6.1-sol"
         self.codex = None
+        self.openai_api_key = ""
+        self.openai_daily_cap_usd = 5.0
+        if self.provider == "openai_api":
+            from sellbird.config import load_env
+            self.openai_api_key = load_env().openai_api_key
         # Whether the last think_json got no reply at all (an outage, logout,
         # rate limit or timeout), as opposed to a reply that wasn't valid
         # JSON. Callers that count model failures must not count outages.
@@ -130,6 +142,8 @@ class Brain:
                 model=self.model, reasoning_effort=self.config.reasoning_effort
             )
             self.quota = CodexQuotaClient(self.codex)
+        elif self.provider == "openai_api":
+            self.quota = None
         else:
             # Lazy import avoids a cycle (quota -> usage -> state).
             from sellbird.integrations.quota import QuotaClient
@@ -166,6 +180,8 @@ class Brain:
         PROVIDER_RECHECK_SECONDS, so a persistent problem doesn't start
         runtimes every heartbeat.
         """
+        if self.provider == "openai_api":
+            return await self._openai_preflight()
         if self.provider != "codex":
             return await self._claude_preflight()
         from sellbird.codex import CodexError
@@ -222,9 +238,43 @@ class Brain:
             await self._mark_available()
         return ""
 
+    async def _openai_preflight(self) -> str:
+        """Check API authentication and model access without running inference."""
+        if not self.openai_api_key:
+            return "OPENAI_API_KEY is missing from the server environment."
+        if not self.model:
+            return "OpenAI API provider requires an explicit model in brain settings."
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.get(
+                    f"https://api.openai.com/v1/models/{self.model}",
+                    headers={"Authorization": f"Bearer {self.openai_api_key}"},
+                )
+            if response.status_code == 200:
+                if self.unavailable:
+                    await self._mark_available()
+                return ""
+            if response.status_code in (401, 403, 404):
+                reason = (
+                    "OpenAI API authentication failed."
+                    if response.status_code == 401
+                    else "OpenAI API key lacks access to the configured model."
+                    if response.status_code == 403
+                    else "Configured OpenAI model was not found or is unavailable."
+                )
+                await self._mark_unavailable(reason)
+                return reason
+            return f"OpenAI API preflight returned HTTP {response.status_code}."
+        except Exception as e:
+            return f"OpenAI API preflight failed ({type(e).__name__})."
+
     def _fingerprint(self):
         if self.provider == "codex":
             return self.codex.fingerprint()
+        if self.provider == "openai_api":
+            digest = hashlib.sha256(self.openai_api_key.encode()).hexdigest()
+            return (self.model, digest)
         from sellbird.claude_runtime import fingerprint
         return fingerprint()
 
@@ -291,6 +341,12 @@ class Brain:
         ``agent``/``task`` label the call in the usage_events ledger so the
         dashboard can attribute tokens and cost to specific work.
         """
+        # OpenAI must always pass through its reservation and accounting guard.
+        if self.provider == "openai_api":
+            return await self._think_openai(
+                prompt, expect_json=expect_json, timeout=timeout,
+                agent=agent, task=task, session_id=session_id,
+            )
         if self.transport is not None:
             return await self._think_transport(prompt, expect_json=expect_json,
                                                timeout=timeout, agent=agent, task=task)
@@ -441,6 +497,180 @@ class Brain:
             f"Last error: {str(last_error)[:200]}"
         )
         return ""
+
+    async def _think_openai(
+        self,
+        prompt: str,
+        *,
+        expect_json: bool = False,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        agent: str = "",
+        task: str = "",
+        session_id: str | None = None,
+    ) -> str:
+        """Make one bounded Responses API call; never retry or fall back."""
+        import httpx
+
+        model = "gpt-6.1-sol"
+        reservation_usd = 0.75
+        max_prompt_bytes = 250_000
+        max_output_tokens = 8192
+
+        if self.model != model:
+            logger.error("OpenAI request blocked: model has no approved cost policy")
+            return ""
+        if not self.openai_api_key:
+            logger.error("OpenAI request blocked: API key is not configured")
+            return ""
+        try:
+            prompt_bytes = len(prompt.encode("utf-8"))
+        except (AttributeError, UnicodeError):
+            logger.error("OpenAI request blocked: prompt is not valid text")
+            return ""
+        if prompt_bytes > max_prompt_bytes:
+            logger.error("OpenAI request blocked: prompt exceeds the 250000-byte limit")
+            return ""
+
+        try:
+            reservation_id = await self.state.reserve_openai_cost(
+                reservation_usd, self.openai_daily_cap_usd
+            )
+        except Exception:
+            logger.exception("OpenAI request blocked: daily cost reservation failed")
+            return ""
+        if not reservation_id:
+            logger.warning("OpenAI daily spending cap reached; request not sent")
+            return ""
+
+        body = {
+            "model": model,
+            "input": prompt,
+            "max_output_tokens": max_output_tokens,
+            "store": False,
+            "prompt_cache_options": {"mode": "implicit", "ttl": "30m"},
+        }
+        if expect_json:
+            body["text"] = {"format": {"type": "json_object"}}
+
+        started = time.monotonic()
+        url = "https://api.openai.com/v1/responses"
+        headers = {"Authorization": f"Bearer {self.openai_api_key}"}
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(url, headers=headers, json=body)
+        except Exception as exc:
+            # A timeout or connection failure can occur after the provider
+            # received the request. Keep the reservation held; do not retry.
+            logger.error("OpenAI request outcome uncertain (%s); reservation retained",
+                         type(exc).__name__)
+            return ""
+
+        if response.status_code != 200:
+            if response.status_code in (400, 401, 403, 404, 422):
+                try:
+                    await self.state.release_openai_reservation(reservation_id)
+                except Exception:
+                    logger.exception("Could not release rejected OpenAI request reservation")
+            else:
+                logger.error(
+                    "OpenAI returned HTTP %s; reservation retained because billing is uncertain",
+                    response.status_code,
+                )
+            return ""
+
+        try:
+            data = response.json()
+            usage = data["usage"]
+            input_tokens = usage["input_tokens"]
+            output_tokens = usage["output_tokens"]
+            details = usage.get("input_tokens_details")
+            if not isinstance(details, dict):
+                raise ValueError("missing input token details")
+
+            cached_tokens = details.get("cached_tokens")
+            cache_write_tokens = details.get("cache_write_tokens")
+            write_details = details.get("cache_write_tokens_details")
+
+            if not isinstance(write_details, dict):
+                raise ValueError("missing cache write breakdown")
+
+            ttl_30m_tokens = write_details.get("ttl_30m_tokens")
+            ttl_12h_tokens = write_details.get("ttl_12h_tokens")
+
+            values = (
+                input_tokens, output_tokens, cached_tokens,
+                cache_write_tokens, ttl_30m_tokens, ttl_12h_tokens,
+            )
+            if any(type(value) is not int or value < 0 for value in values):
+                raise ValueError("invalid token usage values")
+
+            if ttl_30m_tokens + ttl_12h_tokens != cache_write_tokens:
+                raise ValueError("cache write breakdown does not match total")
+
+            if cached_tokens + cache_write_tokens > input_tokens:
+                raise ValueError("cached and written tokens exceed input tokens")
+
+            ordinary_tokens = input_tokens - cached_tokens - cache_write_tokens
+
+            # GPT-6.1 Sol Standard pricing, USD per million tokens.
+            cost_usd = (
+                ordinary_tokens * 2.00
+                + cached_tokens * 0.10
+                + ttl_30m_tokens * 2.50
+                + ttl_12h_tokens * 5.00
+                + output_tokens * 10.00
+            ) / 1_000_000
+
+            if cost_usd > reservation_usd:
+                raise ValueError("reported cost exceeds the reserved maximum")
+
+            output_parts = []
+            for item in data.get("output", []):
+                if not isinstance(item, dict):
+                    continue
+                for content in item.get("content", []):
+                    if (
+                        isinstance(content, dict)
+                        and content.get("type") == "output_text"
+                        and isinstance(content.get("text"), str)
+                    ):
+                        output_parts.append(content["text"])
+            result = "".join(output_parts)
+        except Exception as exc:
+            # Missing or malformed usage must never be treated as zero cost.
+            logger.error("OpenAI response could not be safely accounted (%s); reservation retained",
+                         type(exc).__name__)
+            return ""
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        try:
+            recorded = await self.state.record_usage_event(
+                agent=agent,
+                task=task,
+                session_id=session_id or "",
+                request_key=f"openai:{time.time_ns()}",
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cached_tokens,
+                cache_creation_tokens=cache_write_tokens,
+                cost_usd=cost_usd,
+                duration_ms=duration_ms,
+                num_turns=1,
+                is_error=not bool(result),
+                source="openai_responses_api",
+                provider="openai_api",
+                reservation_id=reservation_id,
+            )
+            if not recorded:
+                logger.error("OpenAI usage was not recorded; reservation remains held")
+                return ""
+        except Exception:
+            logger.exception("OpenAI usage settlement failed; reservation remains held")
+            return ""
+
+        return result
 
     async def _think_codex(
         self,
@@ -617,7 +847,8 @@ class Brain:
             + "\n\nRespond ONLY with valid JSON. No markdown, no explanation."
         )
         response = await self.think(
-            full_prompt, session_id=session_id, agent=agent, task=task
+            full_prompt, session_id=session_id, agent=agent, task=task,
+            expect_json=True,
         )
         self.last_reply_empty = not response
         if not response:
@@ -672,6 +903,10 @@ class Brain:
         user's own interactive work. Fallback when those are unavailable:
         Sellbird's own call counter for this provider against max_daily_calls.
         """
+        if self.provider == "openai_api":
+            # The authoritative dollar limit is enforced atomically immediately
+            # before each request by reserve_openai_cost().
+            return bool(self.openai_api_key and self.model)
         await self._expire_usage_pause()
         if time.monotonic() < self._usage_limited_until:
             # Codex said the plan is out of usage: an unreadable quota must
